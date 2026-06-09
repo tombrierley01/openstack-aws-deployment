@@ -1,0 +1,304 @@
+---
+# Bootstrap the OpenStack control plane on the primary/control node.
+
+- name: Render the deployment manifest
+  ansible.builtin.include_tasks: manifest.yml
+
+- name: Check whether the cluster is already bootstrapped
+  ansible.builtin.command: /snap/bin/sunbeam cluster list
+  register: sb_cluster_list
+  changed_when: false
+  failed_when: false
+
+- name: Check whether a Sunbeam Juju controller already exists
+  ansible.builtin.command: /snap/bin/juju controllers
+  register: juju_controllers
+  changed_when: false
+  failed_when: false
+
+- name: Determine whether the Sunbeam control plane is already bootstrapped
+  ansible.builtin.set_fact:
+    sunbeam_cluster_bootstrapped: >-
+      {{
+        (node_fqdn in (sb_cluster_list.stdout | default(''))) or
+        ((node_fqdn.split('.')[0]) in (sb_cluster_list.stdout | default('')))
+      }}
+
+- name: Install LXD for the local Juju controller
+  become: true
+  community.general.snap:
+    name: lxd
+    state: present
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+- name: Ensure deploy user can access LXD
+  become: true
+  ansible.builtin.user:
+    name: "{{ deploy_user }}"
+    groups: lxd
+    append: true
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+- name: Reset SSH connection so LXD group membership takes effect
+  ansible.builtin.meta: reset_connection
+
+- name: Check whether LXD storage is initialized
+  ansible.builtin.command: /snap/bin/lxc storage show default
+  register: lxd_storage
+  changed_when: false
+  failed_when: false
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+- name: Initialize LXD (storage pool + default profile)
+  become: true
+  ansible.builtin.command: /snap/bin/lxd init --auto
+  when:
+    - not (sunbeam_cluster_bootstrapped | bool)
+    - (lxd_storage.rc | default(1)) != 0
+  changed_when: true
+
+# Without global IPv4 forwarding the bridge NAT only forwards outbound packets;
+# replies arriving on the host's primary NIC are dropped, so the controller
+# container reaches DNS but every TCP connect() to the internet times out and its
+# apt/snap setup fails. Enable forwarding so masqueraded traffic works both ways.
+- name: Enable IPv4 forwarding so the LXD controller container reaches the internet
+  become: true
+  ansible.posix.sysctl:
+    name: net.ipv4.ip_forward
+    value: "1"
+    sysctl_set: true
+    state: present
+    reload: true
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+- name: Determine the host's internet-facing source IP
+  ansible.builtin.shell: |
+    set -euo pipefail
+    ip route show default | grep -oP 'src \K[0-9.]+' | head -n1
+  args:
+    executable: /bin/bash
+  register: host_egress_ip
+  changed_when: false
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+# Juju deliberately filters out the addresses of a bridge named "lxdbr0" (and
+# virbr0) when telling a manual machine how to reach the controller. Because the
+# controller runs in an LXD container, its only address is on that bridge, so the
+# manual machine receives no controller API addresses and stays "pending" forever
+# ("missing addresses not valid" -> "No subnets available in any space"). Use a
+# differently-named bridge so the controller address is NOT filtered (LP#1964513).
+# IPv4 NAT is pinned to the host's internet-facing IP because the management NIC
+# also carries the MetalLB VIPs (whose addresses have no AWS public-IP mapping).
+- name: Create a dedicated (non-lxdbr0) bridge for the Juju controller
+  become: true
+  ansible.builtin.command: >
+    /snap/bin/lxc network create {{ juju_lxd_bridge }}
+    ipv4.address=auto ipv4.nat=true ipv6.address=none
+  register: juju_bridge_create
+  changed_when: "'already exists' not in (juju_bridge_create.stderr | default(''))"
+  failed_when:
+    - juju_bridge_create.rc != 0
+    - "'already exists' not in (juju_bridge_create.stderr | default(''))"
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+- name: Pin the Juju bridge NAT source to the internet-facing IP
+  become: true
+  ansible.builtin.command: /snap/bin/lxc network set {{ juju_lxd_bridge }} ipv4.nat.address {{ host_egress_ip.stdout | trim }}
+  changed_when: true
+  when:
+    - not (sunbeam_cluster_bootstrapped | bool)
+    - (host_egress_ip.stdout | default('') | trim) | length > 0
+
+# Safety net for the jumbo-uplink MTU problem: even with the management NIC pinned
+# to 1500, NAT'd traffic from the controller container can hit PMTU black-holes
+# (the ICMP "fragmentation needed" does not always relay across the NAT boundary),
+# which shows up as "TLS handshake timeout" while downloading the controller charm.
+# Clamp forwarded TCP SYNs to MSS 1460 (1500 path - 40) so every forwarded session
+# negotiates a segment size that fits the internet path regardless of PMTU.
+- name: Clamp forwarded TCP MSS so the controller container's downloads fit the 1500 path
+  become: true
+  ansible.builtin.shell: |
+    set -euo pipefail
+    iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1460 2>/dev/null \
+      || iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1460
+  args:
+    executable: /bin/bash
+  changed_when: true
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+- name: Point the default LXD profile at the Juju bridge
+  become: true
+  ansible.builtin.shell: |
+    set -euo pipefail
+    /snap/bin/lxc profile device remove default eth0 2>/dev/null || true
+    /snap/bin/lxc profile device add default eth0 nic network={{ juju_lxd_bridge }} name=eth0
+  args:
+    executable: /bin/bash
+  changed_when: true
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+- name: Dump host networking state for debugging
+  become: true
+  ansible.builtin.shell: |
+    echo "== ip_forward =="; sysctl net.ipv4.ip_forward
+    echo "== ip -4 addr =="; ip -4 addr
+    echo "== ip route =="; ip route
+    echo "== {{ juju_lxd_bridge }} =="; /snap/bin/lxc network show {{ juju_lxd_bridge }}
+    echo "== default profile =="; /snap/bin/lxc profile show default
+  args:
+    executable: /bin/bash
+  register: net_debug
+  changed_when: false
+  failed_when: false
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+- name: Show host networking state
+  ansible.builtin.debug:
+    var: net_debug.stdout_lines
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+# ROOT CAUSE of the flaky bootstrap: the controller is bootstrapped into a
+# freshly-launched LXD container, and jujud immediately pulls the controller
+# charm from the charmhub CDN. On a cold-booted AWS instance the container's
+# NAT'd path to the internet is not ready for the first several minutes — large
+# TLS downloads to the CDN time out ("TLS handshake timeout") even though the
+# host itself can reach it — so bootstrap fails. Proven on live infra: the
+# identical bootstrap fails at 1-6 min uptime and succeeds at ~8+ min, and a
+# throwaway container can only reach the CDN once the host is warm. Gate on the
+# real capability instead of guessing a delay: launch a throwaway container on
+# the juju bridge and wait until it can complete a TLS handshake to the CDN
+# (a non-000 HTTP code), then bootstrap. A token-free GET to the CDN host
+# returns 403 once TLS works, which is the signal we want.
+- name: Wait until an LXD container can reach the charmhub CDN (cold-boot warm-up gate)
+  become: true
+  ansible.builtin.shell: |
+    set -uo pipefail
+    name="onprem-netcheck"
+    cdn="https://canonical-bos01.cdn.snapcraftcontent.com/"
+    /snap/bin/lxc delete -f "${name}" 2>/dev/null || true
+    if ! /snap/bin/lxc launch ubuntu:24.04 "${name}" >/dev/null 2>&1; then
+      echo "probe container launch failed"; exit 1
+    fi
+    sleep 8
+    ok=0
+    for n in $(seq 1 80); do
+      code="$(/snap/bin/lxc exec "${name}" -- curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "${cdn}" 2>/dev/null || echo 000)"
+      echo "netcheck ${n}: code=${code}"
+      if [ -n "${code}" ] && [ "${code}" != "000" ]; then ok=$((ok+1)); else ok=0; fi
+      if [ "${ok}" -ge 2 ]; then echo "CDN reachable from container — network warm"; break; fi
+      sleep 15
+    done
+    /snap/bin/lxc delete -f "${name}" 2>/dev/null || true
+    if [ "${ok}" -lt 2 ]; then echo "container never reached the CDN within the timeout"; exit 1; fi
+  args:
+    executable: /bin/bash
+  changed_when: false
+  when:
+    - not (sunbeam_cluster_bootstrapped | bool)
+    - "'localhost-localhost' not in (juju_controllers.stdout | default(''))"
+
+# Even with the warm-up gate, keep a small bootstrap retry as a safety net: the
+# cold-start charm download can still race, and retrying (tearing down any
+# partial controller between attempts) is cheap insurance.
+- name: Run juju bootstrap on the localhost (LXD) cloud (retry — cold-start charm download is flaky)
+  ansible.builtin.shell: |
+    set -uo pipefail
+    attempts=3
+    for n in $(seq 1 "${attempts}"); do
+      echo "=== juju bootstrap attempt ${n}/${attempts} ==="
+      if /snap/bin/juju bootstrap localhost localhost-localhost --debug; then
+        echo "bootstrap succeeded on attempt ${n}"
+        exit 0
+      fi
+      echo "bootstrap attempt ${n} failed; tearing down any partial controller before retry"
+      /snap/bin/juju kill-controller -y -t 0 localhost-localhost 2>/dev/null || true
+      /snap/bin/juju unregister -y localhost-localhost 2>/dev/null || true
+      sleep 20
+    done
+    echo "all ${attempts} bootstrap attempts failed"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: juju_bootstrap
+  changed_when: juju_bootstrap.rc == 0
+  failed_when: false
+  when:
+    - not (sunbeam_cluster_bootstrapped | bool)
+    - "'localhost-localhost' not in (juju_controllers.stdout | default(''))"
+
+- name: Collect LXD state after the bootstrap attempt
+  ansible.builtin.command: /snap/bin/lxc list --format compact
+  register: lxc_list
+  changed_when: false
+  failed_when: false
+  when: juju_bootstrap.rc is defined and juju_bootstrap.rc != 0
+
+- name: Surface juju bootstrap diagnostics
+  ansible.builtin.debug:
+    msg: |-
+      juju bootstrap FAILED rc={{ juju_bootstrap.rc | default('n/a') }}
+      ===== JUJU STDOUT =====
+      {{ juju_bootstrap.stdout | default('(none)') }}
+      ===== JUJU STDERR =====
+      {{ juju_bootstrap.stderr | default('(none)') }}
+      ===== LXC LIST =====
+      {{ lxc_list.stdout | default('(none)') }}
+  when: juju_bootstrap.rc is defined and juju_bootstrap.rc != 0
+
+- name: Re-raise the juju bootstrap failure
+  ansible.builtin.fail:
+    msg: "juju bootstrap localhost failed (rc={{ juju_bootstrap.rc }}) — see diagnostics above"
+  when: juju_bootstrap.rc is defined and juju_bootstrap.rc != 0
+
+- name: Bootstrap the control plane (this can take 15-30 minutes)
+  ansible.builtin.command: >
+    /snap/bin/sunbeam cluster bootstrap
+    --role {{ primary_roles }}
+    --manifest {{ manifest_remote_path }}
+    --accept-defaults
+  register: sunbeam_bootstrap
+  changed_when: sunbeam_bootstrap.rc == 0
+  failed_when: false
+  when: not (sunbeam_cluster_bootstrapped | bool)
+
+- name: Collect Juju spaces/subnets/machines after a failed control-plane bootstrap
+  ansible.builtin.shell: |
+    echo "== juju controllers =="; /snap/bin/juju controllers 2>&1 || true
+    echo "== juju models --all =="; /snap/bin/juju models --all 2>&1 || true
+    echo "== juju spaces -m admin/openstack-machines =="; /snap/bin/juju spaces -m admin/openstack-machines 2>&1 || true
+    echo "== juju subnets -m admin/openstack-machines =="; /snap/bin/juju subnets -m admin/openstack-machines 2>&1 || true
+    for m in admin/controller admin/openstack-machines {{ node_fqdn }}/openstack; do
+      echo "== juju machines -m $m =="; /snap/bin/juju machines -m "$m" 2>&1 || true
+      echo "== juju status -m $m =="; /snap/bin/juju status -m "$m" 2>&1 | head -60 || true
+    done
+    echo "== sunbeam logs =="; ls -t ~/.local/share/openstack/ 2>/dev/null || true
+    find ~/snap/openstack ~/.local/share/openstack -name '*.log' 2>/dev/null | xargs -r ls -t 2>/dev/null | head -3
+  args:
+    executable: /bin/bash
+  register: sunbeam_debug
+  changed_when: false
+  failed_when: false
+  when:
+    - not (sunbeam_cluster_bootstrapped | bool)
+    - sunbeam_bootstrap.rc is defined and sunbeam_bootstrap.rc != 0
+
+- name: Surface sunbeam cluster bootstrap diagnostics
+  ansible.builtin.debug:
+    msg: |-
+      sunbeam cluster bootstrap FAILED rc={{ sunbeam_bootstrap.rc | default('n/a') }}
+      ===== SUNBEAM STDOUT =====
+      {{ sunbeam_bootstrap.stdout | default('(none)') }}
+      ===== SUNBEAM STDERR =====
+      {{ sunbeam_bootstrap.stderr | default('(none)') }}
+      ===== JUJU STATE =====
+      {{ sunbeam_debug.stdout | default('(none)') }}
+  when:
+    - not (sunbeam_cluster_bootstrapped | bool)
+    - sunbeam_bootstrap.rc is defined and sunbeam_bootstrap.rc != 0
+
+- name: Re-raise the control-plane bootstrap failure
+  ansible.builtin.fail:
+    msg: "sunbeam cluster bootstrap failed (rc={{ sunbeam_bootstrap.rc }}) — see diagnostics above"
+  when:
+    - not (sunbeam_cluster_bootstrapped | bool)
+    - sunbeam_bootstrap.rc is defined and sunbeam_bootstrap.rc != 0

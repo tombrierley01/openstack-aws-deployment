@@ -1,0 +1,19 @@
+---
+# Configure provider networking + demo project, then export admin credentials.
+
+- name: Render the deployment manifest
+  ansible.builtin.include_tasks: manifest.yml
+
+- name: Configure networking + demo project and emit admin-openrc
+  ansible.builtin.command: >
+    /snap/bin/sunbeam configure
+    --manifest {{ manifest_remote_path }}
+    --accept-defaults
+    --openrc {{ openrc_remote_path }}
+  changed_when: true
+
+- name: Fetch admin-openrc back to the project directory
+  ansible.builtin.fetch:
+    src: "{{ openrc_remote_path }}"
+    dest: "{{ openrc_local_path }}"
+    flat: true

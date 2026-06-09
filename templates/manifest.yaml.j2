@@ -1,0 +1,75 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# =============================================================================
+#  Sunbeam deployment manifest — RENDERED BY ANSIBLE, do not edit on the node.
+#  Source of truth: inventory/aws-vars.yml (or group_vars/all.yml) -> this file.
+#
+#  Schema target: Canonical OpenStack 2024.1 (snap channel 2024.1/stable).
+#  The 2024.1 `Manifest` model only recognises the top-level keys `core:` and
+#  `features:` (see sunbeam/core/manifest.py). Everything below therefore lives
+#  under `core.config.*`; any other top-level key is SILENTLY IGNORED, which is
+#  why an older `deployment:`-rooted manifest behaves as if it were empty and the
+#  deploy falls back to sunbeam's built-in defaults (e.g. the loadbalancer pool
+#  defaults to 172.16.1.201-172.16.1.240, publishing the Juju controller API on
+#  an address that does not exist in the VPC and is unreachable from workers).
+#
+#  This single file preseeds BOTH `sunbeam cluster bootstrap` and
+#  `sunbeam configure`, so they run non-interactively under --accept-defaults.
+# =============================================================================
+
+core:
+  config:
+
+    # --- Outbound proxy (most on-prem sites: not required) ------------------
+    proxy:
+      proxy_required: {{ proxy_required }}
+{% if proxy_required %}
+      http_proxy: "{{ http_proxy }}"
+      https_proxy: "{{ https_proxy }}"
+      no_proxy: "{{ no_proxy }}"
+{% endif %}
+
+    # --- Control-plane bootstrap --------------------------------------------
+    # Management network shared by every node (clustering + internal API). The
+    # CIDR must match a subnet a host IP actually sits on; sunbeam only uses the
+    # existing host IP on this network, it does not assign a new one.
+    bootstrap:
+      management_cidr: {{ management_cidr }}
+
+    # --- MetalLB pool for the OpenStack APIs / Juju controller endpoint ------
+    # Question text: "OpenStack APIs IP ranges". MUST be free IPs on the
+    # management subnet that every node can route to. On AWS these are the
+    # secondary private IPs Terraform attaches to the control node's management
+    # ENI, so the VIPs are reachable VPC-wide.
+    k8s-addons:
+      loadbalancer: "{{ metallb_range }}"
+
+    # --- Demo project/user/network (drives the `sunbeam launch` smoke test) --
+    user:
+      run_demo_setup: {{ run_demo_setup }}
+      username: demo
+      password: "{{ demo_user_password }}"
+      cidr: {{ demo_internal_cidr }}
+      nameservers: "{{ dns_nameservers }}"
+      security_group_rules: true
+      remote_access_location: {{ demo_remote_access_location }}
+
+    # --- External / provider network (floating IPs, north-south) ------------
+    external_network:
+      cidr: {{ external_network_cidr }}
+      gateway: {{ external_network_gateway }}
+      range: {{ external_ip_range }}
+      network_type: {{ 'vlan' if (external_vlan | int) > 0 else 'flat' }}
+      segmentation_id: {{ external_vlan | int }}
+      nic: "{{ external_nic }}"
+
+    # --- MicroCeph OSD disks ---------------------------------------------------
+    # Intentionally NOT set. The worker role adds each node's spare disk as an OSD
+    # out-of-band during the join (roles/sunbeam_worker), because the snap orders
+    # the join's control-plane wait before its OSD-config step and would otherwise
+    # deadlock. Supplying microceph_config here makes sunbeam's OSD step ALSO try
+    # to add the disk -- by the Terraform-computed /dev/disk/by-id/nvme-Amazon...
+    # path, which does not match the nvme-uuid.* path microceph reports -- so it
+    # cannot tell the disk is already added and fails with
+    # "data device ... is not pristine (contains data) - use --wipe to override".
+    # With no preseed, that step auto-detects, finds no unpartitioned disk (ours
+    # consumed it) and skips cleanly.

@@ -1,0 +1,6 @@
+---
+- name: Render the Sunbeam deployment manifest onto the control node
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/../templates/manifest.yaml.j2"
+    dest: "{{ manifest_remote_path }}"
+    mode: "0600"

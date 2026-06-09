@@ -1,0 +1,40 @@
+---
+# Join the additional control nodes for an HA control plane, one at a time, then
+# resize the deployment so the control-plane charms spread onto them.
+#
+# This stage is a no-op for a single-control (non-HA) topology: with control_count
+# = 1 the control_join group is empty and nothing runs here.
+#
+# The extra control nodes token-join exactly like workers do — the same role drives
+# `sunbeam cluster add` on the primary and `sunbeam cluster join` here — but with
+# sunbeam_roles = "control" (from group_vars/control_join.yml). The MicroCeph OSD
+# steps in that role are guarded by `'storage' in sunbeam_roles`, so they are
+# skipped automatically for control nodes.
+- name: Join the additional control nodes (role control) one at a time
+  hosts: control_join
+  gather_facts: false
+  serial: 1
+  roles:
+    - sunbeam_worker
+
+# Once the new members are in the cluster, resize the deployment so Juju spreads
+# the control-plane units across all control nodes (this is what makes the K8s and
+# Juju controller layers actually HA, per the Canonical "scaling the cluster" flow
+# and README "Scale to an HA control plane"). Verify `resize` vs `refresh`
+# semantics against the installed openstack snap revision if this errors.
+- name: Resize the control plane across all control nodes (HA)
+  hosts: control_primary
+  gather_facts: false
+  tasks:
+    - name: Spread the control plane onto the joined control nodes
+      ansible.builtin.command: /snap/bin/sunbeam cluster resize
+      register: cluster_resize
+      changed_when: cluster_resize.rc == 0
+      when: groups['control_join'] | default([]) | length > 0
+
+    - name: Show resize result
+      ansible.builtin.debug:
+        var: cluster_resize.stdout_lines
+      when:
+        - groups['control_join'] | default([]) | length > 0
+        - cluster_resize.stdout_lines is defined

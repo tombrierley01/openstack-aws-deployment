@@ -1,0 +1,42 @@
+# Copy to terraform.tfvars and edit before running `make aws-plan`.
+
+aws_region  = "eu-west-2"
+aws_profile = null
+
+# Use a narrow /32 here. Example:
+# admin_cidr_blocks = ["203.0.113.10/32"]
+admin_cidr_blocks = ["YOUR_PUBLIC_IP/32"]
+
+# Either use an existing EC2 key pair:
+# key_name = "my-existing-key"
+#
+# Or let Terraform create one from your local public key:
+key_name             = null
+ssh_public_key_path  = "~/.ssh/id_ed25519.pub"
+ssh_private_key_path = "~/.ssh/id_ed25519"
+
+# In GitHub Actions the workflow passes ssh_public_key directly from the
+# AWS_SSH_PUBLIC_KEY repository variable instead of reading a local path.
+ssh_public_key = null
+
+# Cluster topology. Two supported shapes:
+#   HA (default):   control_count = 3, compute_count = 3
+#   Minimal/eval:   control_count = 1, compute_count = 1   (NOT HA, single-replica Ceph)
+# control_count must be 1 or an odd number >= 3 (quorum); compute_count must be 1
+# or >= 3. Only the primary control node carries the API VIPs + provider ENI; the
+# rest provide quorum (see docs/03 networking notes). The GitHub Actions pipeline
+# exposes these as the `topology` input (ha / minimal).
+control_count = 3
+compute_count = 3
+
+# Defaults are intentionally modest but still meet this topology:
+# control: 4 vCPU / 16 GiB, compute: 8 vCPU / 32 GiB.
+control_instance_type = "m8i.xlarge"
+compute_instance_type = "m8i.2xlarge"
+
+# Optional: map AWS public Elastic IPs to nested OpenStack private floating IPs.
+# This consumes public IPv4 quota and creates billable public IPv4 addresses.
+allocate_eips_for_openstack_fips = false
+allocate_eips_for_metallb_vips   = false
+
+demo_user_password = "change-me-demo-pass"

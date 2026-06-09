@@ -1,0 +1,124 @@
+---
+# Join a worker node to the cluster with the compute,storage roles using a
+# one-time registration token generated on the primary. Run this play with
+# `serial: 1` so workers join one at a time.
+
+- name: Check current cluster membership (from the primary)
+  ansible.builtin.command: /snap/bin/sunbeam cluster list
+  delegate_to: "{{ primary_host }}"
+  register: sb_cluster_list
+  changed_when: false
+  failed_when: false
+
+- name: Determine whether this worker is already a cluster member
+  ansible.builtin.set_fact:
+    sunbeam_cluster_member_present: >-
+      {{
+        (node_fqdn in (sb_cluster_list.stdout | default(''))) or
+        ((node_fqdn.split('.')[0]) in (sb_cluster_list.stdout | default('')))
+      }}
+
+- name: Join this worker to the cluster
+  when: not (sunbeam_cluster_member_present | bool)
+  vars:
+    primary_join_token_path: "{{ remote_home }}/{{ inventory_hostname }}.token"
+  block:
+    - name: Generate a join token on the primary for {{ node_fqdn }}
+      ansible.builtin.command: >
+        /snap/bin/sunbeam cluster add {{ node_fqdn }}
+        --output {{ primary_join_token_path }}
+      delegate_to: "{{ primary_host }}"
+      changed_when: true
+
+    - name: Read the token from the primary
+      ansible.builtin.slurp:
+        src: "{{ primary_join_token_path }}"
+      delegate_to: "{{ primary_host }}"
+      register: join_token
+
+    - name: Write the token onto this worker
+      ansible.builtin.copy:
+        content: "{{ join_token.content | b64decode }}"
+        dest: /tmp/join.token
+        mode: "0600"
+
+    # The OSD disk must be added OUT OF BAND during the join. In the deployed
+    # openstack snap, `sunbeam cluster join` runs DeployControlPlaneStep BEFORE
+    # ConfigureMicrocephOSDStep, and the control-plane step blocks until microceph
+    # is active — which never happens because microceph has no OSD yet. The OSD
+    # step that would add the disk only runs AFTER that wait, so the join
+    # deadlocks ("Deploying OpenStack Control Plane" hangs forever). MicroCeph
+    # also reports the disk under a non-deterministic /dev/disk/by-id/nvme-uuid.*
+    # path that Terraform cannot predict, so a manifest osd_devices preseed does
+    # not match. Add the spare disk explicitly, using the path microceph itself
+    # reports, in a detached process that runs while the join is blocked.
+    - name: Stage the background MicroCeph OSD-adder (storage nodes only)
+      ansible.builtin.copy:
+        dest: /tmp/onprem-add-osd.sh
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          set -u
+          host="$(hostname -s)"
+          log(){ echo "$(date -u +%H:%M:%S) add-osd: $*"; }
+          # `microceph.ceph osd ls` and the top of `microceph disk list` are
+          # CLUSTER-WIDE: on the 2nd+ storage node they show OTHER nodes' OSDs.
+          # Counting those would make this node wrongly skip adding its own disk
+          # (the deadlock-breaker would no-op and the join's own OSD step then
+          # fails "data device ... is not pristine"). So scope everything to THIS
+          # host: count only OSDs whose LOCATION is $host in the "Disks configured"
+          # table, and only ever add a disk from the local "Available
+          # unpartitioned disks" section.
+          for _ in $(seq 1 180); do
+            if ! sudo microceph status >/dev/null 2>&1; then sleep 10; continue; fi
+            local_osds="$(sudo microceph disk list 2>/dev/null | awk -F'|' -v h="$host" '
+              /Disks configured/{cfg=1; next}
+              /Available unpartitioned/{cfg=0}
+              cfg && /\/dev\//{gsub(/[ \t]/,"",$3); if($3==h) c++}
+              END{print c+0}')"
+            if [ "${local_osds:-0}" -ge 1 ]; then
+              log "local OSD already present"; exit 0
+            fi
+            path="$(sudo microceph disk list 2>/dev/null | awk -F'|' '
+              /Available unpartitioned/{avail=1; next}
+              avail{for(i=1;i<=NF;i++){if($i ~ /\/dev\//){gsub(/[ \t]/,"",$i); print $i; exit}}}')"
+            if [ -n "${path:-}" ]; then
+              log "adding $path"
+              if sudo microceph disk add "$path" --wipe; then log "added"; exit 0; fi
+            fi
+            sleep 10
+          done
+          log "timed out"; exit 1
+      when: "'storage' in sunbeam_roles"
+
+    - name: Launch the OSD-adder detached (runs during the blocking join)
+      ansible.builtin.shell: setsid bash /tmp/onprem-add-osd.sh >/tmp/onprem-add-osd.log 2>&1 </dev/null &
+      changed_when: false
+      when: "'storage' in sunbeam_roles"
+
+    # --accept-defaults keeps every other join prompt non-interactive.
+    - name: Join the cluster with roles "{{ sunbeam_roles }}" (can take 10-20 minutes)
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          token="$(tr -d '\n' < /tmp/join.token)"
+          /snap/bin/sunbeam cluster join --role {{ sunbeam_roles | quote }} --accept-defaults "${token}"
+        executable: /bin/bash
+      changed_when: true
+
+  always:
+    - name: Remove the OSD-adder script from this worker
+      ansible.builtin.file:
+        path: /tmp/onprem-add-osd.sh
+        state: absent
+
+    - name: Remove the token file from this worker
+      ansible.builtin.file:
+        path: /tmp/join.token
+        state: absent
+
+    - name: Remove the token file from the primary
+      ansible.builtin.file:
+        path: "{{ primary_join_token_path }}"
+        state: absent
+      delegate_to: "{{ primary_host }}"

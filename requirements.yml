@@ -1,0 +1,7 @@
+---
+# Install with:  make deps   (or)   ansible-galaxy collection install -r requirements.yml
+collections:
+  - name: community.general   # provides the `snap` module used to install the openstack snap
+    version: ">=8.0.0"
+  - name: ansible.posix       # sysctl / general POSIX helpers used by preflight + common role
+    version: ">=1.5.0"

@@ -1,0 +1,85 @@
+---
+# =============================================================================
+#  Global configuration for the Canonical OpenStack (Sunbeam) deployment.
+#  Values marked [FILL IN] MUST be set for your environment before deploying.
+# =============================================================================
+
+# --- Snap / release channel -------------------------------------------------
+# Current GA is 2024.1/stable (Caracal). Run `snap info openstack` for options.
+# ALL nodes must run the SAME channel.
+snap_channel: "2024.1/stable"
+
+# --- Deploy user ------------------------------------------------------------
+# An existing user on every node with passwordless-capable sudo and your SSH
+# public key installed. Sunbeam runs as THIS user (never as root).
+deploy_user: "ubuntu"                          # [FILL IN if not 'ubuntu']
+
+# --- Local Juju controller (LXD) --------------------------------------------
+# Name of the LXD bridge the local Juju controller container attaches to. It
+# must NOT be "lxdbr0": Juju filters lxdbr0/virbr0 addresses out when telling a
+# manual machine how to reach the controller, which leaves the machine stuck in
+# "pending" with no subnets. See roles/sunbeam_primary/tasks/main.yml.
+juju_lxd_bridge: "jujubr0"
+
+# --- Role assignment --------------------------------------------------------
+# `network` and `compute` roles are mutually exclusive, so the OVN L3 gateway
+# (network role) lives on the primary control node. Extra control nodes join for
+# HA with the `control` role only; workers carry compute + storage.
+primary_roles: "control,network"     # the single bootstrap/primary control node
+control_join_roles: "control"        # additional control nodes (HA quorum)
+worker_roles: "compute,storage"
+
+# --- Management network -----------------------------------------------------
+# The subnet your nodes sit on (internal API + clustering traffic).
+management_cidr: "10.0.0.0/24"                 # [FILL IN]
+
+# MetalLB pool: a small range of FREE IPs on the management subnet that
+# Kubernetes assigns to the public OpenStack API endpoints. Must NOT overlap
+# node IPs or any DHCP range.
+metallb_range: "10.0.0.20-10.0.0.29"           # [FILL IN]
+
+# --- External / provider network (floating IPs, north-south traffic) --------
+external_network_cidr: "10.0.0.0/24"           # [FILL IN] provider subnet
+external_network_gateway: "10.0.0.1"           # [FILL IN]
+# Floating-IP allocation pool — FREE IPs, outside DHCP and the MetalLB range.
+external_ip_range: "10.0.0.100-10.0.0.200"     # [FILL IN]
+# NIC (or bridge) on the CONTROL node that carries provider/external traffic.
+# Leave as "" to share the management NIC (flat single-NIC labs).
+external_nic: "eth1"                           # [FILL IN or "" for single-NIC]
+# Optional VLAN id for the external network (0/empty = untagged/flat).
+external_vlan: 0
+
+# --- DNS / NTP --------------------------------------------------------------
+dns_nameservers: "8.8.8.8 8.8.4.4"             # [FILL IN] resolvers for instances
+ntp_servers: "ntp.ubuntu.com"                  # chrony NTP source on all nodes
+
+# --- Storage (MicroCeph) ----------------------------------------------------
+# Spare, UNPARTITIONED disk on each worker dedicated to Ceph. Override per-host
+# in host_vars/<hostname>.yml if a worker uses a different device.
+ceph_osd_disk: "/dev/sdb"                       # [FILL IN if not /dev/sdb]
+
+# --- Demo / verification project (used by `sunbeam launch` smoke test) ------
+# Creates a demo user, project and private tenant network during `configure`.
+run_demo_setup: true
+demo_internal_cidr: "192.168.122.0/24"         # demo tenant (private) network
+demo_user_password: "change-me-demo-pass"      # [FILL IN] override via vault in prod
+# remote = demo VMs reachable from outside via floating IPs (multi-node default).
+demo_remote_access_location: "remote"
+
+# --- Outbound proxy (only if your site requires one) ------------------------
+proxy_required: false
+http_proxy: ""
+https_proxy: ""
+no_proxy: "127.0.0.1,localhost,{{ management_cidr }}"
+
+# --- Hardware preflight thresholds (override only if you know what you do) ---
+min_cores: 4
+min_ram_mb_control: 16000
+min_ram_mb_compute: 32000
+min_root_disk_gb: 100
+
+# --- Derived paths on the control node (no need to edit) --------------------
+remote_home: "/home/{{ deploy_user }}"
+manifest_remote_path: "{{ remote_home }}/manifest.yaml"
+openrc_remote_path: "{{ remote_home }}/admin-openrc"
+openrc_local_path: "./admin-openrc"

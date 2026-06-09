@@ -1,0 +1,10 @@
+---
+# Full end-to-end deployment. Runs every stage in order.
+# Usage:  make deploy   (or)   ansible-playbook playbooks/site.yml
+- ansible.builtin.import_playbook: 00-preflight.yml
+- ansible.builtin.import_playbook: 10-prepare-nodes.yml
+- ansible.builtin.import_playbook: 20-bootstrap-primary.yml
+- ansible.builtin.import_playbook: 25-join-control.yml
+- ansible.builtin.import_playbook: 30-configure-cloud.yml
+- ansible.builtin.import_playbook: 40-join-workers.yml
+- ansible.builtin.import_playbook: 50-verify.yml

@@ -1,0 +1,7 @@
+---
+# Variables for the single bootstrap/primary control node (the one host in the
+# control_primary group). Roles: control (K8s/Juju/OpenStack APIs) + network
+# (OVN L3 gateway). This node also carries the MetalLB API VIPs and the provider
+# ENI, so the OpenStack/Juju API endpoints are reachable VPC-wide.
+sunbeam_roles: "{{ primary_roles }}"
+sunbeam_prepare_bootstrap: true

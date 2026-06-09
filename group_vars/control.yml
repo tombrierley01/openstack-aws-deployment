@@ -1,0 +1,9 @@
+---
+# Shared settings for ALL control-plane nodes. `control` is a parent group whose
+# members live in one of two child groups, where the per-node differences are set:
+#   group_vars/control_primary.yml — the single bootstrap node (roles control,network)
+#   group_vars/control_join.yml    — additional control nodes that join for HA (role control)
+#
+# Default to NOT preparing a node for bootstrap; only control_primary overrides
+# this to true (child-group vars take precedence over this parent default).
+sunbeam_prepare_bootstrap: false

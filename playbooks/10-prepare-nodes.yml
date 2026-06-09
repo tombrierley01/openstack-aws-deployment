@@ -1,0 +1,7 @@
+---
+- name: Prepare every node — hosts file, time sync, snap install, Sunbeam prep
+  hosts: all
+  gather_facts: true
+  roles:
+    - common         # sudoers, hostname, /etc/hosts (FQDNs), chrony
+    - sunbeam_node   # install openstack snap + run prepare-node-script

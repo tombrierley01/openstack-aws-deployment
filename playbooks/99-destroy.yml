@@ -1,0 +1,76 @@
+---
+# DESTRUCTIVE teardown for labs / clean redeploys.
+# Usage:  make destroy CONFIRM=DESTROY
+- name: Tear down the Sunbeam cluster
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Require explicit confirmation
+      ansible.builtin.assert:
+        that:
+          - confirm | default('') == 'DESTROY'
+        fail_msg: "Refusing to destroy. Re-run with:  make destroy CONFIRM=DESTROY"
+      run_once: true
+
+    - name: Remove Juju LXD controller containers on the control node
+      become: true
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if ! command -v /snap/bin/lxc >/dev/null 2>&1; then
+          echo "changed=0"
+          exit 0
+        fi
+        changed=0
+        while read -r container; do
+          if [ -n "${container}" ]; then
+            /snap/bin/lxc delete "${container}" --force || true
+            changed=1
+          fi
+        done < <(/snap/bin/lxc list --format csv -c n 2>/dev/null | awk '/^juju-/ { print }')
+        if /snap/bin/lxc network show {{ juju_lxd_bridge | default('jujubr0') }} >/dev/null 2>&1; then
+          /snap/bin/lxc network delete {{ juju_lxd_bridge | default('jujubr0') }} || true
+          changed=1
+        fi
+        echo "changed=${changed}"
+      args:
+        executable: /bin/bash
+      register: lxd_juju_cleanup
+      changed_when: "'changed=1' in lxd_juju_cleanup.stdout"
+      failed_when: false
+      when: inventory_hostname in groups['control']
+
+    - name: Purge OpenStack/Sunbeam snaps and their dependencies
+      become: true
+      ansible.builtin.shell: |
+        set -euo pipefail
+        changed=0
+        for snap_name in openstack openstack-hypervisor microceph juju k8s microk8s; do
+          if snap list "${snap_name}" >/dev/null 2>&1; then
+            snap remove --purge "${snap_name}" || true
+            changed=1
+          fi
+        done
+        echo "changed=${changed}"
+      args:
+        executable: /bin/bash
+      register: snap_purge
+      changed_when: "'changed=1' in snap_purge.stdout"
+      failed_when: false
+
+    - name: Remove deploy-user Sunbeam and Juju client state
+      become: true
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/home/{{ deploy_user }}/.local/share/juju"
+        - "/home/{{ deploy_user }}/.local/share/openstack"
+        - "/home/{{ deploy_user }}/snap/juju"
+        - "/home/{{ deploy_user }}/snap/openstack"
+
+    - name: Reminder about residual disk state
+      ansible.builtin.debug:
+        msg: >
+          Snaps removed on {{ inventory_hostname }}. If you will redeploy, wipe the Ceph OSD
+          disk ({{ ceph_osd_disk | default('the spare disk') }}) on the workers first, e.g.:
+          'sudo wipefs -a {{ ceph_osd_disk | default('/dev/sdX') }} && sudo sgdisk --zap-all {{ ceph_osd_disk | default('/dev/sdX') }}'.

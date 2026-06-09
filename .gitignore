@@ -1,0 +1,37 @@
+# --- Secrets & generated cloud credentials (NEVER commit) ---
+admin-openrc*
+*-openrc
+*.openrc
+clouds.yaml
+.vault_pass
+vault_pass*.txt
+inventory/aws-hosts.yml
+inventory/aws-vars.yml
+.ssh/
+
+# --- Cluster join tokens (sensitive, short-lived) ---
+*.token
+*.asc
+
+# --- Ansible runtime artifacts ---
+*.retry
+*.log
+.ansible/
+fact_cache/
+collections/
+
+# --- Editor / OS noise ---
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/
+
+# --- Terraform runtime artifacts ---
+**/.terraform/
+**/.terraform.lock.hcl
+**/terraform.tfstate
+**/terraform.tfstate.*
+**/terraform.tfvars
+**/*.tfplan
+**/backend.hcl

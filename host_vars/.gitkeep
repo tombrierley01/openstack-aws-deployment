@@ -1,0 +1,5 @@
+# Place per-node overrides here as host_vars/<inventory_hostname>.yml
+# Example — a worker whose spare Ceph disk is /dev/nvme1n1:
+#
+#   # host_vars/cloud-3.yml
+#   ceph_osd_disk: /dev/nvme1n1

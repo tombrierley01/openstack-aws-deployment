@@ -1,0 +1,35 @@
+#cloud-config
+preserve_hostname: false
+hostname: ${hostname}
+fqdn: ${fqdn}
+manage_etc_hosts: false
+package_update: true
+packages:
+  - python3
+  - qemu-guest-agent
+write_files:
+  - path: /etc/sudoers.d/90-${deploy_user}-sunbeam
+    permissions: "0440"
+    owner: root:root
+    content: |
+      ${deploy_user} ALL=(ALL) NOPASSWD:ALL
+%{ if provider_nic_name != "" ~}
+  - path: /etc/netplan/60-sunbeam-provider.yaml
+    permissions: "0644"
+    owner: root:root
+    content: |
+      network:
+        version: 2
+        ethernets:
+          ${provider_nic_name}:
+            dhcp4: false
+            dhcp6: false
+            link-local: []
+            optional: true
+%{ endif ~}
+runcmd:
+%{ if provider_nic_name != "" ~}
+  - netplan apply || true
+  - ip link set ${provider_nic_name} up || true
+%{ endif ~}
+  - systemctl enable --now qemu-guest-agent || true

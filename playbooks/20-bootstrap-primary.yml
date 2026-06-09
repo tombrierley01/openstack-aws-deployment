@@ -1,0 +1,6 @@
+---
+- name: Bootstrap the OpenStack control plane on the primary node
+  hosts: control_primary
+  gather_facts: false
+  roles:
+    - sunbeam_primary   # render manifest + sunbeam cluster bootstrap --role control,network

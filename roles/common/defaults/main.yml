@@ -1,0 +1,3 @@
+---
+# Short hostname derived from the node's FQDN (e.g. cloud-1.example.com -> cloud-1).
+node_short: "{{ node_fqdn.split('.')[0] }}"

@@ -1,0 +1,8 @@
+---
+# Name of the LXD bridge the local Juju controller container attaches to. It
+# must NOT be "lxdbr0": Juju filters lxdbr0/virbr0 addresses out when a manual
+# machine resolves the controller's API address, leaving the machine stuck in
+# "pending" with no subnets (Juju LP#1964513). Defined here as a role default so
+# it is available for both the AWS run (vars from inventory/aws-vars.yml) and the
+# bare-metal run (vars from group_vars/all.yml).
+juju_lxd_bridge: "jujubr0"

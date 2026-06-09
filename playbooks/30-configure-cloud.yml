@@ -1,0 +1,9 @@
+---
+- name: Configure provider networking + demo project and export admin credentials
+  hosts: control_primary
+  gather_facts: false
+  tasks:
+    - name: Run Sunbeam configure and fetch admin-openrc
+      ansible.builtin.include_role:
+        name: sunbeam_primary
+        tasks_from: configure

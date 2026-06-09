@@ -1,0 +1,66 @@
+---
+- name: Verify the control plane and compute fabric
+  hosts: control_primary
+  gather_facts: false
+  vars:
+    run_smoke_launch: true
+  tasks:
+    - name: List cluster members and roles
+      ansible.builtin.command: /snap/bin/sunbeam cluster list
+      register: cluster_list
+      changed_when: false
+
+    - name: Show cluster members
+      ansible.builtin.debug:
+        var: cluster_list.stdout_lines
+
+    - name: List hypervisors (expect 3 compute hosts, state up)
+      ansible.builtin.shell:
+        cmd: "source {{ openrc_remote_path }} && openstack hypervisor list"
+        executable: /bin/bash
+      register: hyp_list
+      changed_when: false
+      failed_when: false
+
+    - name: Show hypervisors
+      ansible.builtin.debug:
+        var: hyp_list.stdout_lines
+
+    - name: List compute + network services
+      ansible.builtin.shell:
+        cmd: "source {{ openrc_remote_path }} && openstack compute service list && echo '---' && openstack network agent list"
+        executable: /bin/bash
+      register: svc_list
+      changed_when: false
+      failed_when: false
+
+    - name: Show services/agents
+      ansible.builtin.debug:
+        var: svc_list.stdout_lines
+
+    - name: Smoke test — boot a demo instance with `sunbeam launch`
+      ansible.builtin.command: /snap/bin/sunbeam launch ubuntu --name smoke-test
+      register: launch_out
+      changed_when: true
+      failed_when: false
+      when: run_smoke_launch | bool
+
+    - name: Show smoke-test instance details (SSH command + floating IP)
+      ansible.builtin.debug:
+        var: launch_out.stdout_lines
+      when: run_smoke_launch | bool
+
+- name: Verify distributed Ceph storage
+  hosts: compute[0]
+  gather_facts: false
+  tasks:
+    - name: Query MicroCeph health (expect HEALTH_OK, 3 OSDs)
+      become: true
+      ansible.builtin.command: microceph.ceph -s
+      register: ceph_status
+      changed_when: false
+      failed_when: false
+
+    - name: Show Ceph status
+      ansible.builtin.debug:
+        var: ceph_status.stdout_lines

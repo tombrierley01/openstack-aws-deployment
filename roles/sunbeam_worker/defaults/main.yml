@@ -1,0 +1,5 @@
+---
+# The primary/control node that issues join tokens (the single bootstrap node).
+primary_host: "{{ groups['control_primary'][0] }}"
+# Roles assigned when this worker joins (also set in group_vars/compute.yml).
+sunbeam_roles: "{{ worker_roles }}"

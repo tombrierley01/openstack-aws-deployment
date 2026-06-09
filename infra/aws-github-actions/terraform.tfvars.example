@@ -1,0 +1,23 @@
+# Copy to terraform.tfvars and run this stack locally with AWS credentials that
+# can create IAM, S3 and DynamoDB resources.
+
+aws_region  = "<aws-region>"
+aws_profile = "<aws-profile>"
+
+# Optional but recommended guardrail so you cannot bootstrap the wrong account.
+target_account_id = "<aws-account-id>"
+
+github_owner = "<github-owner-or-org>"
+github_repo  = "<github-repository-name>"
+allowed_refs = ["refs/heads/<branch-name>"]
+
+# This intentionally attaches AdministratorAccess because this role owns the
+# full AWS infra lifecycle for this lab stack. Replace role_policy_arns with a
+# narrower managed policy once the final required AWS API surface is known.
+role_name        = "openstack-github-actions-admin"
+role_policy_arns = ["arn:aws:iam::aws:policy/AdministratorAccess"]
+
+# If this AWS account already has the GitHub OIDC provider, set:
+# create_github_oidc_provider      = false
+# existing_github_oidc_provider_arn = "arn:aws:iam::<account-id>:oidc-provider/token.actions.githubusercontent.com"
+create_github_oidc_provider = true

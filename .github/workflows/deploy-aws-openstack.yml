@@ -1,0 +1,246 @@
+name: Deploy AWS OpenStack
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Deploy or destroy the AWS infrastructure"
+        required: true
+        default: deploy
+        type: choice
+        options:
+          - deploy
+          - destroy
+      run_openstack:
+        description: "Run the Ansible Sunbeam/OpenStack deployment after Terraform apply"
+        required: true
+        default: true
+        type: boolean
+      topology:
+        description: "Cluster size: 'ha' = 3 control + 3 worker (HA control plane + HA Ceph); 'minimal' = 1 control + 1 worker (cheapest eval, NOT HA, single-replica Ceph)."
+        required: true
+        default: ha
+        type: choice
+        options:
+          - ha
+          - minimal
+      admin_cidr:
+        description: "Your public IP or CIDR to whitelist for SSH + OpenStack API + Horizon dashboard (e.g. 203.0.113.10 or 203.0.113.0/24). A bare IP is treated as /32. Leave blank to allow only the CI runner."
+        required: false
+        default: ""
+        type: string
+      reset_failed_deploy_state:
+        description: "Failed deploy recovery only: purge existing Sunbeam/OpenStack state before redeploying"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: aws-openstack-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  TF_LOCK_TABLE: ${{ vars.TF_LOCK_TABLE }}
+  TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+  TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+  TF_VAR_ssh_public_key: ${{ vars.AWS_SSH_PUBLIC_KEY }}
+  TF_VAR_ssh_private_key_path: ${{ github.workspace }}/.ssh/onprem-cloud-aws
+  TF_VAR_demo_user_password: ${{ secrets.OPENSTACK_DEMO_PASSWORD }}
+  AWS_SSH_PRIVATE_KEY: ${{ secrets.AWS_SSH_PRIVATE_KEY }}
+  ADDITIONAL_ADMIN_CIDR_BLOCKS_JSON: ${{ vars.ADDITIONAL_ADMIN_CIDR_BLOCKS_JSON }}
+  ADMIN_CIDR_INPUT: ${{ inputs.admin_cidr }}
+  TOPOLOGY_INPUT: ${{ inputs.topology }}
+  ALLOCATE_EIPS_FOR_OPENSTACK_FIPS: ${{ vars.ALLOCATE_EIPS_FOR_OPENSTACK_FIPS }}
+  ALLOCATE_EIPS_FOR_METALLB_VIPS: ${{ vars.ALLOCATE_EIPS_FOR_METALLB_VIPS }}
+
+jobs:
+  deploy:
+    name: ${{ inputs.action }} AWS OpenStack
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Check required configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in AWS_REGION AWS_ROLE_ARN TF_STATE_BUCKET TF_LOCK_TABLE TF_STATE_KEY TF_VAR_ssh_public_key AWS_SSH_PRIVATE_KEY TF_VAR_demo_user_password; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required GitHub variable or secret: ${name}"
+              exit 1
+            fi
+          done
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.1.0
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-session-name: github-actions-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        shell: bash
+        run: aws sts get-caller-identity
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+      - name: Install Ansible
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/ansible-venv"
+          "${RUNNER_TEMP}/ansible-venv/bin/python" -m pip install --upgrade pip
+          "${RUNNER_TEMP}/ansible-venv/bin/python" -m pip install ansible
+          echo "${RUNNER_TEMP}/ansible-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Configure SSH and Terraform inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "${GITHUB_WORKSPACE}/.ssh"
+          printf '%s\n' "${AWS_SSH_PRIVATE_KEY}" > "${GITHUB_WORKSPACE}/.ssh/onprem-cloud-aws"
+          chmod 600 "${GITHUB_WORKSPACE}/.ssh/onprem-cloud-aws"
+
+          # The CI runner's own IP must always be allowed so this job can SSH in
+          # and run Ansible. The user's whitelisted IP (workflow input) and any
+          # repo-level extra CIDRs are merged into additional_admin_cidr_blocks,
+          # which Terraform unions with admin_cidr_blocks for the SG ingress.
+          runner_ip="$(curl -fsS https://checkip.amazonaws.com | tr -d '\r\n')"
+          echo "TF_VAR_admin_cidr_blocks=[\"${runner_ip}/32\"]" >> "$GITHUB_ENV"
+
+          extra_cidrs_json="${ADDITIONAL_ADMIN_CIDR_BLOCKS_JSON:-[]}"
+          if [ -n "${ADMIN_CIDR_INPUT:-}" ]; then
+            user_cidr="${ADMIN_CIDR_INPUT}"
+            case "${user_cidr}" in
+              */*) : ;;                      # already a CIDR
+              *) user_cidr="${user_cidr}/32" ;;
+            esac
+            extra_cidrs_json="$(python3 -c 'import json,sys; lst=json.loads(sys.argv[1] or "[]"); lst.append(sys.argv[2]); print(json.dumps(sorted(set(lst))))' "${extra_cidrs_json}" "${user_cidr}")"
+          fi
+          if [ "${extra_cidrs_json}" != "[]" ]; then
+            echo "TF_VAR_additional_admin_cidr_blocks=${extra_cidrs_json}" >> "$GITHUB_ENV"
+          fi
+
+          # Translate the chosen topology into node counts. 'minimal' is a cheap,
+          # non-HA eval (1 control + 1 worker, single-replica Ceph); 'ha' is the
+          # full 3 control + 3 worker production shape.
+          case "${TOPOLOGY_INPUT:-ha}" in
+            minimal)
+              echo "TF_VAR_control_count=1" >> "$GITHUB_ENV"
+              echo "TF_VAR_compute_count=1" >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "TF_VAR_control_count=3" >> "$GITHUB_ENV"
+              echo "TF_VAR_compute_count=3" >> "$GITHUB_ENV"
+              ;;
+          esac
+
+          if [ -n "${ALLOCATE_EIPS_FOR_OPENSTACK_FIPS:-}" ]; then
+            echo "TF_VAR_allocate_eips_for_openstack_fips=${ALLOCATE_EIPS_FOR_OPENSTACK_FIPS}" >> "$GITHUB_ENV"
+          fi
+
+          if [ -n "${ALLOCATE_EIPS_FOR_METALLB_VIPS:-}" ]; then
+            echo "TF_VAR_allocate_eips_for_metallb_vips=${ALLOCATE_EIPS_FOR_METALLB_VIPS}" >> "$GITHUB_ENV"
+          fi
+
+          {
+            printf 'bucket         = "%s"\n' "${TF_STATE_BUCKET}"
+            printf 'key            = "%s"\n' "${TF_STATE_KEY}"
+            printf 'region         = "%s"\n' "${AWS_REGION}"
+            printf 'dynamodb_table = "%s"\n' "${TF_LOCK_TABLE}"
+            printf 'encrypt        = true\n'
+          } > infra/aws/backend.hcl
+
+      - name: Terraform init
+        shell: bash
+        run: terraform -chdir=infra/aws init -backend-config=backend.hcl
+
+      - name: Terraform apply
+        if: ${{ inputs.action == 'deploy' }}
+        shell: bash
+        run: terraform -chdir=infra/aws apply -auto-approve
+
+      - name: Terraform destroy
+        if: ${{ inputs.action == 'destroy' }}
+        shell: bash
+        run: terraform -chdir=infra/aws destroy -auto-approve
+
+      - name: Install Ansible collections
+        if: ${{ inputs.action == 'deploy' && inputs.run_openstack }}
+        shell: bash
+        run: make deps
+
+      - name: Wait for SSH
+        if: ${{ inputs.action == 'deploy' && inputs.run_openstack }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 45); do
+            if make aws-ping; then
+              exit 0
+            fi
+            echo "SSH not ready yet; retry ${attempt}/45"
+            sleep 20
+          done
+          exit 1
+
+      - name: Reset existing Sunbeam/OpenStack state
+        if: ${{ inputs.action == 'deploy' && inputs.run_openstack && inputs.reset_failed_deploy_state }}
+        shell: bash
+        run: ansible-playbook -i inventory/aws-hosts.yml -e @inventory/aws-vars.yml playbooks/99-destroy.yml -e confirm=DESTROY
+
+      - name: Deploy OpenStack with Ansible
+        if: ${{ inputs.action == 'deploy' && inputs.run_openstack }}
+        shell: bash
+        run: make aws-deploy
+
+      - name: Fetch admin credentials (admin-openrc)
+        if: ${{ inputs.action == 'deploy' && inputs.run_openstack }}
+        shell: bash
+        run: make aws-openrc        # writes ./admin-openrc.aws (contains OS_PASSWORD)
+
+      - name: Upload admin-openrc artifact
+        if: ${{ inputs.action == 'deploy' && inputs.run_openstack }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-openrc
+          path: admin-openrc.aws
+          retention-days: 7
+
+      - name: Print dashboard URL and Horizon login fields
+        if: ${{ inputs.action == 'deploy' && inputs.run_openstack }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "== Horizon dashboard URL =="
+          make aws-dashboard
+
+          # Horizon asks for User Name, Domain and Password. The first two are not
+          # secret and are printed here; the password is in the admin-openrc
+          # artifact (OS_PASSWORD) so it never lands in the build log.
+          user="$(grep -E '^export OS_USERNAME=' admin-openrc.aws | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+          domain="$(grep -E '^export OS_USER_DOMAIN_NAME=' admin-openrc.aws | head -n1 | cut -d= -f2- | tr -d '"' || true)"
+          echo
+          echo "== Horizon login =="
+          echo "  User Name: ${user:-admin}"
+          echo "  Domain:    ${domain:-default}"
+          echo "  Password:  download the 'admin-openrc' artifact from this run -> value of OS_PASSWORD"
+          echo
+          echo "NOTE: the dashboard runs on a private MetalLB VIP. Whitelisting your"
+          echo "IP (admin_cidr) only grants access if that VIP is reachable from it —"
+          echo "set the ALLOCATE_EIPS_FOR_METALLB_VIPS repo variable to 'true' for a"
+          echo "public Elastic IP, or reach it over a VPN / SSH tunnel into the VPC."

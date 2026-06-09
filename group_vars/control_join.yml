@@ -1,0 +1,8 @@
+---
+# Variables for the additional control nodes (the control_join group) that
+# token-join the cluster to form an HA control plane. They take the `control`
+# role only — K8s/dqlite and Juju controller quorum — while the `network` role
+# (OVN L3 gateway) and the provider ENI stay on the primary. This group is empty
+# for a single-control (non-HA) deployment, in which case nothing joins here.
+sunbeam_roles: "{{ control_join_roles }}"
+sunbeam_prepare_bootstrap: false

@@ -1,0 +1,4 @@
+# Managed by onprem-cloud (common role) -- do not edit by hand.
+{% for s in ntp_servers.split() %}
+server {{ s }} iburst
+{% endfor %}

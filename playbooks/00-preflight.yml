@@ -1,0 +1,127 @@
+---
+- name: Preflight — validate hardware, OS and inventory before any changes
+  hosts: all
+  gather_facts: true
+  tasks:
+    - name: Inventory must be customised (no example placeholders left)
+      ansible.builtin.assert:
+        that:
+          - "'example.com' not in node_fqdn"
+          - "'.' in node_fqdn"
+        fail_msg: "{{ inventory_hostname }}: set a real node_fqdn in inventory/hosts.yml (still a placeholder)."
+
+    - name: OS must be Ubuntu 24.04+
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"
+          - ansible_distribution_version is version('24.04', '>=')
+        fail_msg: "{{ inventory_hostname }} is {{ ansible_distribution }} {{ ansible_distribution_version }}; Ubuntu 24.04 required."
+
+    - name: Minimum CPU cores
+      ansible.builtin.assert:
+        that:
+          - ansible_processor_vcpus | int >= min_cores | int
+        fail_msg: "{{ inventory_hostname }} has {{ ansible_processor_vcpus }} vCPUs; need >= {{ min_cores }}."
+
+    - name: Minimum memory (control node)
+      ansible.builtin.assert:
+        that:
+          - ansible_memtotal_mb | int >= min_ram_mb_control | int
+        fail_msg: "{{ inventory_hostname }} has {{ ansible_memtotal_mb }}MB RAM; control node needs >= {{ min_ram_mb_control }}MB."
+      when: inventory_hostname in groups['control']
+
+    - name: Minimum memory (compute nodes)
+      ansible.builtin.assert:
+        that:
+          - ansible_memtotal_mb | int >= min_ram_mb_compute | int
+        fail_msg: "{{ inventory_hostname }} has {{ ansible_memtotal_mb }}MB RAM; compute node needs >= {{ min_ram_mb_compute }}MB."
+      when: inventory_hostname in groups['compute']
+
+    - name: Check CPU virtualization flags (compute nodes)
+      ansible.builtin.command: grep -Ec '(vmx|svm)' /proc/cpuinfo
+      register: kvm_flags
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname in groups['compute']
+
+    - name: KVM must be available on compute nodes
+      ansible.builtin.assert:
+        that:
+          - kvm_flags.stdout | int > 0
+        fail_msg: "{{ inventory_hostname }}: no vmx/svm flags — enable hardware virtualization in BIOS (else instances use slow emulation)."
+      when: inventory_hostname in groups['compute']
+
+    - name: Ceph OSD disk path must be a block device (compute nodes)
+      ansible.builtin.command:
+        argv:
+          - test
+          - -b
+          - "{{ ceph_osd_disk }}"
+      register: ceph_disk_check
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname in groups['compute']
+
+    - name: Ceph OSD disk must exist (compute nodes)
+      ansible.builtin.assert:
+        that:
+          - ceph_disk_check.rc == 0
+        fail_msg: "{{ inventory_hostname }}: {{ ceph_osd_disk }} not found. Set ceph_osd_disk (group_vars/all.yml or host_vars)."
+      when: inventory_hostname in groups['compute']
+
+    - name: Check whether the Ceph OSD disk already has partitions (compute nodes)
+      ansible.builtin.command:
+        argv:
+          - lsblk
+          - -nr
+          - -o
+          - TYPE
+          - "{{ ceph_osd_disk }}"
+      register: ceph_disk_lsblk
+      changed_when: false
+      failed_when: false
+      when:
+        - inventory_hostname in groups['compute']
+        - ceph_disk_check.rc == 0
+
+    - name: Warn if the Ceph OSD disk already has partitions (compute nodes)
+      ansible.builtin.debug:
+        msg: "WARNING: {{ ceph_osd_disk }} has existing partitions — MicroCeph needs a clean, unpartitioned disk. Wipe it before deploying."
+      when:
+        - inventory_hostname in groups['compute']
+        - ceph_disk_lsblk.stdout_lines | default([]) | select('equalto', 'part') | list | length > 0
+
+    - name: Topology sanity — exactly one bootstrap (primary) control node
+      ansible.builtin.assert:
+        that:
+          - groups['control_primary'] | default([]) | length == 1
+        fail_msg: >-
+          Expected exactly 1 control_primary (bootstrap) node; found
+          {{ groups['control_primary'] | default([]) | length }}. The inventory
+          must place the bootstrap node in the control_primary group and any
+          additional control nodes in control_join (both children of control).
+      run_once: true
+
+    - name: Topology sanity — control count keeps quorum (1, 3 or 5)
+      ansible.builtin.assert:
+        that:
+          - groups['control'] | length in [1, 3, 5]
+        fail_msg: >-
+          Found {{ groups['control'] | length }} control nodes. Use 1 (non-HA)
+          or an odd number (3 or 5) so the K8s/dqlite and Juju controller keep
+          quorum.
+      run_once: true
+
+    - name: Soft-check outbound reachability to the snap store
+      ansible.builtin.uri:
+        url: https://api.snapcraft.io/v2/snaps/info/openstack
+        method: HEAD
+        status_code: [200, 401, 404]
+        timeout: 10
+      register: snap_reach
+      failed_when: false
+      changed_when: false
+
+    - name: Note snap-store reachability
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: snap store reachable = {{ (snap_reach.status | default(0)) in [200, 401, 404] }} (configure a snap proxy if false)."

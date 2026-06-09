@@ -1,0 +1,4 @@
+---
+# Set to true only on the primary/control node so prepare-node-script runs with
+# the --bootstrap flag. Overridden to true via group_vars/control_primary.yml.
+sunbeam_prepare_bootstrap: false

@@ -1,0 +1,38 @@
+---
+- name: Join the worker nodes (compute,storage) one at a time
+  hosts: compute
+  gather_facts: false
+  serial: 1             # join sequentially to avoid cluster races
+  roles:
+    - sunbeam_worker    # token from primary -> copy -> sunbeam cluster join
+
+# Minimal/eval topology only: with a single storage node there is just one OSD, so
+# the default 3-replica Ceph pools sit undersized and block I/O (min_size unmet),
+# which would fail the smoke test. Drop replication to a single copy so the one-OSD
+# cluster is usable. Best-effort and a no-op for the HA topology (>= 3 OSDs).
+- name: Single-OSD Ceph replication (minimal/eval topology only)
+  hosts: compute[0]
+  gather_facts: false
+  tasks:
+    - name: Set Ceph pools and defaults to a single replica
+      become: true
+      when: groups['compute'] | length == 1
+      ansible.builtin.shell: |
+        set -uo pipefail
+        microceph.ceph config set global osd_pool_default_size 1 || true
+        microceph.ceph config set global osd_pool_default_min_size 1 || true
+        for pool in $(microceph.ceph osd pool ls 2>/dev/null); do
+          microceph.ceph osd pool set "$pool" size 1 || true
+          microceph.ceph osd pool set "$pool" min_size 1 || true
+        done
+        microceph.ceph -s || true
+      args:
+        executable: /bin/bash
+      register: ceph_single_replica
+      changed_when: true
+      failed_when: false
+
+    - name: Show single-replica Ceph result
+      ansible.builtin.debug:
+        var: ceph_single_replica.stdout_lines
+      when: groups['compute'] | length == 1

@@ -1,0 +1,174 @@
+---
+# Base prerequisites required on every node before Sunbeam runs.
+
+- name: Ensure passwordless sudo for the deploy user (Sunbeam scripts call sudo)
+  become: true
+  ansible.builtin.copy:
+    dest: "/etc/sudoers.d/90-{{ deploy_user }}-onprem"
+    content: "{{ deploy_user }} ALL=(ALL) NOPASSWD:ALL\n"
+    mode: "0440"
+    validate: "visudo -cf %s"
+
+# AWS cloud-init writes EVERY ENI private IP into /etc/netplan/50-cloud-init.yaml
+# as a static address. On the control node that includes the MetalLB VIPs
+# (.20-.29), and systemd-networkd makes one of those VIPs the PRIMARY address on
+# the management NIC (the node IP arrives later via DHCP). sunbeam's
+# get_local_ip_by_cidr() then returns a VIP, so clusterd's address is computed as
+# <vip>:7000 and `sunbeam cluster bootstrap` dies with "connection refused"
+# (clusterd actually listens on the node IP). The VIPs only need to exist on the
+# AWS ENI (Terraform assigns them) for VPC routing; MetalLB L2 announces them via
+# ARP and does NOT need them configured on the host interface. Strip the static
+# addresses from the management NIC so the node keeps only its DHCP IP, making
+# sunbeam's local-IP selection deterministic.
+- name: Stage the management-NIC netplan fixer
+  become: true
+  ansible.builtin.copy:
+    dest: /usr/local/sbin/onprem-fix-mgmt-netplan.py
+    mode: "0755"
+    content: |
+      #!/usr/bin/env python3
+      import sys, glob, yaml
+      iface = sys.argv[1]
+      changed = False
+      for path in glob.glob("/etc/netplan/*.yaml"):
+          try:
+              data = yaml.safe_load(open(path)) or {}
+          except Exception:
+              continue
+          eths = (data.get("network", {}) or {}).get("ethernets", {}) or {}
+          cfg = eths.get(iface)
+          if not isinstance(cfg, dict):
+              continue
+          dirty = False
+          if cfg.get("addresses"):
+              del cfg["addresses"]
+              dirty = True
+          # Pin MTU to 1500. The AWS ENA NIC defaults to jumbo frames (9001), but
+          # the path to the internet is 1500. The juju/LXD controller container
+          # NATs out through this NIC, and its large TLS packets get black-holed
+          # on the 9001->1500 boundary (charm download dies with "TLS handshake
+          # timeout"), which makes the bootstrap flaky. A uniform 1500 removes the
+          # mismatch.
+          if cfg.get("mtu") != 1500:
+              cfg["mtu"] = 1500
+              dirty = True
+          if dirty:
+              with open(path, "w") as out:
+                  yaml.safe_dump(data, out)
+              changed = True
+      print("changed" if changed else "noop")
+  when: node_management_ip is defined
+
+- name: Strip MetalLB VIP static addresses from the management NIC
+  become: true
+  ansible.builtin.shell: |
+    set -euo pipefail
+    MGMT_IP="{{ node_management_ip }}"
+    IFACE="$(ip -o -4 addr show | awk -v ip="${MGMT_IP}/" '$4 ~ "^"ip {print $2; exit}')"
+    [ -n "${IFACE}" ] || { echo "noop: mgmt ip not on any interface"; exit 0; }
+    result="$(python3 /usr/local/sbin/onprem-fix-mgmt-netplan.py "${IFACE}")"
+    if [ "${result}" = "changed" ]; then netplan apply || true; fi
+    # Force the jumbo (9001) ENA NIC down to the 1500 internet path MTU right now,
+    # independent of netplan timing, so the juju controller container's NAT'd
+    # charm download does not get black-holed on the MTU boundary.
+    ip link set dev "${IFACE}" mtu 1500 || true
+    # Drop any already-configured non-node addresses on the mgmt NIC right now.
+    for a in $(ip -o -4 addr show dev "${IFACE}" | awk '{print $4}' | grep -v "^${MGMT_IP}/"); do
+      ip addr del "$a" dev "${IFACE}" || true
+    done
+    echo "${result}: ${IFACE} now has $(ip -o -4 addr show dev "${IFACE}" | awk '{print $4}' | tr '\n' ' ')"
+  args:
+    executable: /bin/bash
+  register: mgmt_nic_fix
+  changed_when: "'changed' in mgmt_nic_fix.stdout"
+  when: node_management_ip is defined
+
+# The provider/external ENI is named by PCI slot on Nitro instances (e.g.
+# enp40s0), not the ens6 the config assumed, so cloud-init never configured it
+# and it stays DOWN. Sunbeam's OVN network-agents step then cannot find the
+# external NIC and loops forever on the management NIC. Detect the spare physical
+# NIC (a real device with no IPv4 address), bring it up for OVN, and use it as
+# the external network NIC.
+- name: Detect the provider NIC (physical interface with no IPv4 address)
+  become: true
+  ansible.builtin.shell: |
+    set -euo pipefail
+    for n in $(ls /sys/class/net); do
+      [ "$n" = "lo" ] && continue
+      [ -e "/sys/class/net/$n/device" ] || continue
+      if ip -o -4 addr show dev "$n" | grep -q "inet "; then continue; fi
+      echo "$n"; break
+    done
+  args:
+    executable: /bin/bash
+  register: provider_nic_detect
+  changed_when: false
+
+- name: Configure the detected provider NIC for the external network
+  when: (provider_nic_detect.stdout | trim) | length > 0
+  block:
+    - name: Bring the provider NIC up (no IP; OVN/OVS manages it)
+      become: true
+      ansible.builtin.command: ip link set {{ provider_nic_detect.stdout | trim }} up
+      changed_when: true
+
+    - name: Use the detected provider NIC as the external network NIC
+      ansible.builtin.set_fact:
+        external_nic: "{{ provider_nic_detect.stdout | trim }}"
+
+# The OpenStack hypervisor's OVN external bridge mapping uses external_nic. Only
+# the control node has a real provider ENI; the compute workers have none, so the
+# hypervisor's `configure` hook crashes bringing that NIC up
+# (_ensure_link_up -> IndexError). Compute nodes don't carry external/provider
+# traffic themselves (the OVN gateway chassis does), so a dummy interface of that
+# name satisfies the hook without affecting routing. Create it (idempotently)
+# wherever an interface of that name doesn't already exist, BEFORE the node joins
+# and the hypervisor configures. NOTE: real floating-IP / external connectivity
+# still requires a real provider NIC on the gateway path (topology follow-up).
+- name: Ensure the external-network NIC exists (dummy where there is no provider ENI)
+  become: true
+  ansible.builtin.shell: |
+    set -euo pipefail
+    NIC="{{ external_nic }}"
+    if ip link show "$NIC" >/dev/null 2>&1; then
+      echo "exists: $NIC"
+    else
+      ip link add "$NIC" type dummy
+      ip link set "$NIC" up
+      echo "created dummy: $NIC"
+    fi
+  args:
+    executable: /bin/bash
+  register: ext_nic_dummy
+  changed_when: "'created' in ext_nic_dummy.stdout"
+
+- name: Set the system hostname to the short name
+  become: true
+  ansible.builtin.hostname:
+    name: "{{ node_short }}"
+
+- name: Populate /etc/hosts with every node's FQDN (clustering recognises FQDNs only)
+  become: true
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} ANSIBLE MANAGED -- onprem-cloud cluster nodes"
+    block: |
+      {% for h in groups['all'] %}
+      {{ hostvars[h].node_management_ip | default(hostvars[h].ansible_host) }} {{ hostvars[h].node_fqdn }} {{ hostvars[h].node_fqdn.split('.')[0] }}
+      {% endfor %}
+
+- name: Install chrony for time synchronisation
+  become: true
+  ansible.builtin.apt:
+    name: chrony
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Configure chrony NTP sources
+  become: true
+  ansible.builtin.template:
+    src: onprem-chrony.conf.j2
+    dest: /etc/chrony/conf.d/onprem.conf
+    mode: "0644"
+  notify: Restart chrony

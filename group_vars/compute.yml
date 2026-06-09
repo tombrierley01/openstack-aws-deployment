@@ -1,0 +1,6 @@
+---
+# Variables applied to the `compute` group (your 3 worker nodes).
+# Roles joined to the cluster for each worker: compute (hypervisor) + storage
+# (MicroCeph OSD on `ceph_osd_disk`). Defined here so the join playbook can
+# read `sunbeam_roles` per group.
+sunbeam_roles: "{{ worker_roles }}"
